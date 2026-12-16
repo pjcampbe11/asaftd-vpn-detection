@@ -1,0 +1,18 @@
+Dec 01 2026 09:00:00 vpn-edge-01 : %ASA-6-302013: Built inbound TCP connection 1 for outside:198.51.100.7/50000 (198.51.100.7/50000) to identity:203.0.113.10/443 (203.0.113.10/443)
+Dec 01 2026 09:00:01 vpn-edge-01 : %ASA-6-725001: Starting SSL handshake with client outside:198.51.100.7/50000 to 203.0.113.10/443 for TLS session
+Dec 01 2026 09:00:05 vpn-edge-01 : %ASA-6-716038: Group <CORP> User <alice> IP <192.0.2.10> Authentication: successful, Session Type: WebVPN.
+Dec 01 2026 09:00:06 vpn-edge-01 : %ASA-6-113039: Group <CORP> User <alice> IP <192.0.2.10> AnyConnect parent session started.
+Dec 01 2026 09:10:00 vpn-edge-01 : %ASA-6-716039: Group <CORP> User <bob> IP <198.51.100.66> Authentication: rejected, Session Type: WebVPN.
+Dec 01 2026 09:10:20 vpn-edge-01 : %ASA-6-113039: Group <CORP> User <bob> IP <198.51.100.66> AnyConnect parent session started.
+Dec 01 2026 09:20:00 vpn-edge-01 : %ASA-6-716038: Group <CORP> User <carol> IP <192.0.2.30> Authentication: successful, Session Type: WebVPN.
+Dec 01 2026 09:20:30 vpn-edge-01 : %ASA-6-113039: Group <CORP> User <carol> IP <203.0.113.99> AnyConnect parent session started.
+Dec 01 2026 09:30:00 vpn-edge-01 : %ASA-5-111008: User 'enable_15' executed the 'reload' command.
+Dec 01 2026 09:30:05 vpn-edge-01 : %ASA-5-199001: Reload command executed from Telnet (remote 10.20.0.5).
+Dec 01 2026 09:35:00 vpn-edge-01 : %ASA-6-199005: Startup begin
+Dec 01 2026 09:36:00 vpn-edge-01 : %ASA-6-199002: Startup completed. Beginning operation.
+Dec 02 2026 03:12:40 vpn-edge-01 : %ASA-1-716528: Unexpected fiber scheduler error; possible out-of-memory condition
+Dec 02 2026 03:14:02 vpn-edge-01 : %ASA-6-199005: Startup begin
+Dec 02 2026 03:15:10 vpn-edge-01 : %ASA-6-199002: Startup completed. Beginning operation.
+Dec 02 2026 04:00:00 vpn-edge-01 : %ASA-5-111010: User 'admin', running 'CLI' from IP 10.20.0.5, executed 'no logging message 302014'
+Dec 02 2026 04:01:00 vpn-edge-01 : %ASA-5-111010: User 'admin', running 'CLI' from IP 10.20.0.5, executed 'capture cap1 interface inside match tcp any any eq 389'
+Dec 02 2026 04:02:00 vpn-edge-01 : %ASA-5-111010: User 'admin', running 'CLI' from IP 10.20.0.5, executed 'access-list OUT extended permit tcp any host 10.1.1.1 eq 443'

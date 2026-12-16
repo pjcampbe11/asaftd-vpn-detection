@@ -1,0 +1,6 @@
+Cisco Adaptive Security Appliance Software Version 9.20(4)235
+Firepower Extensible Operating System Version 2.14(1.163)
+Device Manager Version 7.20(1)
+
+Compiled on Mon 10-Aug-26 by builders
+System image file is "disk0:/installables/switch/fxos-k8-fp2k-lfbff.2.14.1.163.SPA"

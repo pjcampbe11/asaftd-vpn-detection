@@ -1,0 +1,29 @@
+`comment("
+=====================================================================================
+ASA/FTD - syslog silence and selective suppression
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : HUNT. Schedule hourly once baselined.
+Logic    : DEV-Silence = an hour with 0 connection messages (302013 / 302014) on a device
+           that normally sends them while it keeps sending other messages (the ArcaneDoor
+           actor suppressed exactly these IDs in memory), or a device that stopped logging.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog" OR "%ASA-" OR "%FTD-") earliest=-7d
+| rex "%(?<plat>ASA|FTD)-(?<sev>\d)-(?<msg_id>\d{6}):\s?(?<msg_text>.*)"
+| bin _time span=1h
+| stats count AS total count(eval(in(msg_id, "302013","302014"))) AS conn by host _time
+| eventstats count(eval(conn > 0)) AS hours_with_conn by host
+| sort 0 host _time
+| streamstats current=f last(conn) AS prev_conn by host
+| where hours_with_conn >= 24 AND conn = 0 AND total > 0 AND prev_conn > 0
+| eval signal="DEV-Silence", stage="2a-Compromised?: connection messages stopped while other logging continues"
+| append [
+    | tstats latest(_time) AS last_seen count WHERE index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog") earliest=-7d by host
+    | where last_seen < relative_time(now(), "-30m") AND count > 1000
+    | eval signal="DEV-Silence", stage="2a-Compromised?: device stopped sending syslog", _time=last_seen ]
+| table _time host signal stage total conn prev_conn
+| sort - _time

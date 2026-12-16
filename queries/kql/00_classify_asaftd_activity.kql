@@ -1,0 +1,71 @@
+// =====================================================================================
+// ASA/FTD VPN - stage classifier per source IP
+// Platform : Microsoft Sentinel (CommonSecurityLog or Syslog from the firewalls)
+// Type     : HUNT. Run over the full window (2026-09-01 forward).
+// ATT&CK   : T1595, T1190, T1110, T1078
+//
+// Logic: for every outside source that talked to the VPN service, collect what it did and
+// label it. The firewall logs don't show HTTP request bodies, so the strongest exploit
+// evidence here is timing: a source that reached the VPN service in the 5 minutes before an
+// unplanned reload. A pattern of crashes after the same source is the CVE-2026-131524 shape.
+//   0-Scan            TLS handshakes to the VPN service, no authentication attempt
+//   1-AuthAttempt     authentication rejects only
+//   1-ExploitAttempt  last contact before an unplanned reload, or a session without auth success
+//   2b-NoEvidence     authenticated normally (listed so you can see the whole picture)
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: set to the full window, e.g. 120d (from 2026-09-01)
+// Cisco ASA / FTD syslog arrives in Sentinel either as CEF (CommonSecurityLog, Cisco ASA
+// connector) or as plain syslog (Syslog table). This block normalises both into one shape:
+//   Device  - firewall host name     MsgId - six-digit message ID     Text - full message
+let AsaLogs = union isfuzzy=true
+    (CommonSecurityLog
+     | where TimeGenerated > ago(lookback)
+     | where DeviceVendor =~ "Cisco" and DeviceProduct has_any ("ASA", "Firepower", "Threat Defense", "FTD")
+     | extend Device = coalesce(DeviceName, Computer), MsgId = tostring(DeviceEventClassID), Text = Message),
+    (Syslog
+     | where TimeGenerated > ago(lookback)
+     | where SyslogMessage has_any ("%ASA-", "%FTD-")
+     | extend Device = coalesce(HostName, Computer), MsgId = extract(@"%(ASA|FTD)-(\d)-(\d{6})", 3, SyslogMessage), Text = SyslogMessage)
+    | project TimeGenerated, Device, MsgId, Text;
+let UserIpRegex = @"User\s*<?([^>\s]+?)>?\s+IP\s*<?([0-9a-fA-F.:]+)>?";
+let Asa = AsaLogs
+    | extend SrcIP = coalesce(extract(@"(?:with client|for) \S+?:([0-9a-fA-F.:]+)/", 1, Text),
+                              extract(UserIpRegex, 2, Text),
+                              extract(@"user IP = ([0-9a-fA-F.:]+)", 1, Text));
+let Starts = Asa | where MsgId == "199005" | project StartTime = TimeGenerated, Device;
+let Planned = Asa
+    | where MsgId in ("199001", "104001", "104002") or (MsgId in ("111008", "111010") and Text matches regex @"(?i)\breload\b")
+    | project MarkTime = TimeGenerated, Device;
+let Crashes = Starts
+    | join kind=leftouter Planned on Device
+    | extend IsPlanned = iff(MarkTime between ((StartTime - 60m) .. StartTime), 1, 0)
+    | summarize Planned = max(IsPlanned) by Device, StartTime
+    | where Planned == 0
+    | project Device, StartTime;
+let CrashSuspects = Asa
+    | where MsgId in ("725001", "302013") and isnotempty(SrcIP)
+    | join kind=inner Crashes on Device
+    | where TimeGenerated between ((StartTime - 5m) .. StartTime)
+    | summarize CrashesAfterContact = dcount(StartTime) by SrcIP;
+Asa
+| where isnotempty(SrcIP) and not(ipv4_is_private(SrcIP))
+| summarize Handshakes = countif(MsgId == "725001"),
+            Rejects = countif(MsgId in ("716039", "113005", "113015")),
+            AuthOk = countif(MsgId in ("716038")),
+            SessionStarts = countif(MsgId in ("716001", "113039")),
+            Users = make_set(extract(UserIpRegex, 1, Text), 20),
+            Devices = make_set(Device, 10),
+            FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+          by SrcIP
+| join kind=leftouter CrashSuspects on SrcIP
+| extend CrashesAfterContact = coalesce(CrashesAfterContact, 0)
+| extend Stage = case(
+    CrashesAfterContact > 0, "1-ExploitAttempt: last contact before an unplanned reload",
+    SessionStarts > 0 and AuthOk == 0 and Rejects > 0, "1-ExploitAttempt: session after rejects, no auth success (CVE-2026-131525 shape)",
+    SessionStarts > 0 and AuthOk == 0, "1-ExploitAttempt?: session without auth success seen (check cert/SAML groups)",
+    Rejects > 0 and AuthOk == 0, "1-AuthAttempt: rejects only",
+    Handshakes > 0 and Rejects == 0 and AuthOk == 0, "0-Scan: handshakes, no auth attempt",
+    "2b-NoEvidence: authenticated normally")
+| project-away SrcIP1
+| sort by CrashesAfterContact desc, SessionStarts desc, Rejects desc

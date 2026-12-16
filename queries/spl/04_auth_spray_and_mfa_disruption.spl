@@ -1,0 +1,43 @@
+`comment("
+=====================================================================================
+ASA/FTD VPN - password spray and MFA challenge disruption
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : HUNT.
+Logic    : VPN-Spray = one source rejected for 10+ users in 10 min. VPN-Disrupt = a user who
+           logs in while 2+ other IPs collect rejects for the same user in the same 10 min
+           (the shape CVE-2026-131526 would leave). Weak alone; read with 03.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog" OR "%ASA-" OR "%FTD-") earliest=-24h
+| rex "%(?<plat>ASA|FTD)-(?<sev>\d)-(?<msg_id>\d{6}):\s?(?<msg_text>.*)"
+| search msg_id IN ("716038","716039","113005","113015")
+| rex field=msg_text "User\s*<?(?<vpn_user>[^>\s]+?)>?\s+IP\s*<?(?<vpn_ip>[0-9a-fA-F.:]+)>?"
+| rex field=msg_text "user = (?<aaa_user>[^\s:]+)"
+| rex field=msg_text "user IP = (?<aaa_ip>[0-9a-fA-F.:]+)"
+| eval user_n = coalesce(vpn_user, aaa_user), ip_n = coalesce(vpn_ip, aaa_ip)
+| bin _time span=10m
+| eval ok_ip = if(msg_id="716038", ip_n, null()), rej_ip = if(msg_id!="716038", ip_n, null()), rej_user = if(msg_id!="716038", user_n, null())
+| stats dc(rej_user) AS users_rejected count(rej_ip) AS rejects values(rej_user) AS sample_users by _time ip_n
+| where users_rejected >= 10
+| eval signal="VPN-Spray", stage="1-AuthAttempt: password spray"
+| append [
+    search index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog" OR "%ASA-" OR "%FTD-") earliest=-24h
+    | rex "%(?<plat>ASA|FTD)-(?<sev>\d)-(?<msg_id>\d{6}):\s?(?<msg_text>.*)"
+    | search msg_id IN ("716038","716039","113005","113015")
+    | rex field=msg_text "User\s*<?(?<vpn_user>[^>\s]+?)>?\s+IP\s*<?(?<vpn_ip>[0-9a-fA-F.:]+)>?"
+| rex field=msg_text "user = (?<aaa_user>[^\s:]+)"
+| rex field=msg_text "user IP = (?<aaa_ip>[0-9a-fA-F.:]+)"
+| eval user_n = coalesce(vpn_user, aaa_user), ip_n = coalesce(vpn_ip, aaa_ip)
+    | where isnotnull(user_n) AND user_n!="*****"
+    | bin _time span=10m
+    | eval ok_ip = if(msg_id="716038", ip_n, null()), rej_ip = if(msg_id!="716038", ip_n, null())
+    | stats values(ok_ip) AS ok_ips values(rej_ip) AS rej_ips by _time user_n
+    | eval other_rej = mvmap(rej_ips, if(isnull(mvfind(ok_ips, "^" . rej_ips . "$")), rej_ips, null()))
+    | where mvcount(ok_ips) > 0 AND mvcount(other_rej) >= 2
+    | eval signal="VPN-Disrupt", stage="1-ExploitAttempt?: rejects for a user from other IPs while they log in" ]
+| table _time signal stage ip_n users_rejected rejects sample_users user_n ok_ips other_rej
+| sort - _time

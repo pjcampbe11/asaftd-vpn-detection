@@ -1,0 +1,44 @@
+`comment("
+=====================================================================================
+ASA/FTD VPN - sessions without authentication, and session hand-offs
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : DETECTION after tuning (exclude certificate-only and SAML tunnel groups).
+Logic    : VPN-NoAuth = session start (716001 / 113039) with no auth success for that user
+           or IP in the 10 min before; after a reject from the same IP it's the
+           CVE-2026-131525 shape. VPN-Handoff = the user's last successful auth (716038) in
+           the past 2 min came from a different IP (CVE-2026-131527 / -131529 shape).
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog" OR "%ASA-" OR "%FTD-") earliest=-24h
+| rex "%(?<plat>ASA|FTD)-(?<sev>\d)-(?<msg_id>\d{6}):\s?(?<msg_text>.*)"
+| search msg_id IN ("716001","113039","716038","113004","113012","716039","113005","113015")
+| rex field=msg_text "User\s*<?(?<vpn_user>[^>\s]+?)>?\s+IP\s*<?(?<vpn_ip>[0-9a-fA-F.:]+)>?"
+| rex field=msg_text "user = (?<aaa_user>[^\s:]+)"
+| rex field=msg_text "user IP = (?<aaa_ip>[0-9a-fA-F.:]+)"
+| eval user_n = coalesce(vpn_user, aaa_user), ip_n = coalesce(vpn_ip, aaa_ip)
+| rex field=msg_text "Group\s*<?(?<tunnel_group>[^>\s]+)>?"
+| search NOT tunnel_group IN ("CERT-ONLY-GROUP")
+| eval ok_ts = if(in(msg_id, "716038","113004","113012"), _time, null())
+| eval ok716_ts = if(msg_id="716038", _time, null()), ok716_ip = if(msg_id="716038", ip_n, null())
+| eval rej_ts = if(in(msg_id, "716039","113005","113015"), _time, null())
+| sort 0 _time
+| streamstats last(ok_ts) AS last_ok_user by host user_n
+| streamstats last(ok716_ts) AS last_ok_ip by host ip_n
+| streamstats last(rej_ts) AS last_rej_ip by host ip_n
+| streamstats last(ok716_ip) AS last_auth_ip last(ok716_ts) AS last_auth_ts by host user_n
+| where in(msg_id, "716001","113039")
+| eval authed = if((_time - last_ok_user) <= 600 OR (_time - last_ok_ip) <= 600, 1, 0)
+| eval rejected_first = if((_time - last_rej_ip) <= 600, 1, 0)
+| eval handoff = if(isnotnull(last_auth_ip) AND last_auth_ip != ip_n AND (_time - last_auth_ts) <= 120, 1, 0)
+| eval signal = case(authed=0, "VPN-NoAuth", handoff=1, "VPN-Handoff")
+| where isnotnull(signal)
+| eval stage = case(
+    signal="VPN-NoAuth" AND rejected_first=1, "1-ExploitAttempt: session after a reject, no auth success (CVE-2026-131525 shape)",
+    signal="VPN-NoAuth", "1-ExploitAttempt?: session without auth success (rule out cert/SAML groups)",
+    true(), "1-ExploitAttempt: session from a different IP than the one that authenticated (CVE-2026-131527/-131529 shape)")
+| table _time host signal stage tunnel_group user_n ip_n last_auth_ip msg_text
+| sort - _time

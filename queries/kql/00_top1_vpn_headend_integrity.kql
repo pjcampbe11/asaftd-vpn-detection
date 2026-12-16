@@ -1,0 +1,61 @@
+// =====================================================================================
+// ASA/FTD VPN - TOP 1: if you only run one query, run this one.
+// Platform : Microsoft Sentinel (CommonSecurityLog or Syslog from the firewalls)
+// Type     : DETECTION. Keep it after patching: it also catches the next VPN-service bug and implant tampering.
+// ATT&CK   : T1190, T1499.004, T1685, T1059.008, T1040, T1602.002
+//
+// Logic: the firewall itself tells you when something is wrong with it.
+//   VPN-Reload  a startup (199005) with no reload command (199001, or 'reload' in 111008/111010)
+//               and no failover switch (104001/104002) in the 60 minutes before. Failed heap
+//               exploitation (CVE-2026-131524) and the exploited DoS bugs (CVE-2026-20349,
+//               CVE-2026-76418) all end in an unplanned reload.
+//   VPN-Fault   serious internal errors Cisco documents for the fiber scheduler and heap.
+//   DEV-Admin   commands that change logging, checkheaps, core dumps, accounts or AAA, start
+//               packet captures, copy files off the box, or open management on outside.
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: set to the full window, e.g. 120d (from 2026-09-01)
+// Cisco ASA / FTD syslog arrives in Sentinel either as CEF (CommonSecurityLog, Cisco ASA
+// connector) or as plain syslog (Syslog table). This block normalises both into one shape:
+//   Device  - firewall host name     MsgId - six-digit message ID     Text - full message
+let AsaLogs = union isfuzzy=true
+    (CommonSecurityLog
+     | where TimeGenerated > ago(lookback)
+     | where DeviceVendor =~ "Cisco" and DeviceProduct has_any ("ASA", "Firepower", "Threat Defense", "FTD")
+     | extend Device = coalesce(DeviceName, Computer), MsgId = tostring(DeviceEventClassID), Text = Message),
+    (Syslog
+     | where TimeGenerated > ago(lookback)
+     | where SyslogMessage has_any ("%ASA-", "%FTD-")
+     | extend Device = coalesce(HostName, Computer), MsgId = extract(@"%(ASA|FTD)-(\d)-(\d{6})", 3, SyslogMessage), Text = SyslogMessage)
+    | project TimeGenerated, Device, MsgId, Text;
+let ErrorIds = dynamic(["199010","199011","716505","716507","716508","716509","716510","716515","716516","716519","716522","716528"]);
+let AdminRegex = @"(?i)(no logging|logging message \d+ level|logging (trap|buffered|host) |checkheaps|coredump|username \S+ (password|privilege)|enable password|aaa (authentication|authorization)|\bcapture \S+|copy \S+ (tftp|ftp|scp|http|https|smb):|boot system|config-register|(http|ssh|telnet) \S+ \S+ (outside|internet|untrust))";
+let ExcludedDevices = dynamic([]);                           // lab or known-flapping units
+let Asa = AsaLogs | where Device !in (ExcludedDevices);
+let Starts = Asa | where MsgId == "199005" | project StartTime = TimeGenerated, Device, StartText = Text;
+let Planned = Asa
+    | where MsgId in ("199001", "104001", "104002")
+         or (MsgId in ("111008", "111010") and Text matches regex @"(?i)\breload\b")
+    | project MarkTime = TimeGenerated, Device;
+let Unplanned = Starts
+    | join kind=leftouter Planned on Device
+    | extend IsPlanned = iff(MarkTime between ((StartTime - 60m) .. StartTime), 1, 0)
+    | summarize Planned = max(IsPlanned) by Device, StartTime, StartText
+    | where Planned == 0
+    | project TimeGenerated = StartTime, Device, Signal = "VPN-Reload",
+              Stage = "1-ExploitAttempt: unplanned reload (crash) - check what reached the VPN service just before",
+              Detail = StartText;
+let Faults = Asa
+    | where MsgId in (ErrorIds)
+    | project TimeGenerated, Device, Signal = "VPN-Fault",
+              Stage = "1-ExploitAttempt: serious internal error - pull crashinfo and open a TAC case", Detail = Text;
+let Admin = Asa
+    | where MsgId in ("111008", "111010") and Text matches regex AdminRegex
+    | extend Stage = case(
+        Text matches regex @"(?i)no logging|logging message \d+ level|checkheaps|coredump", "3-PostExploitation?: logging or integrity check changed",
+        Text matches regex @"(?i)\bcapture \S+|copy \S+ (tftp|ftp|scp|http|https|smb):", "3-PostExploitation?: capture or file copied off the box",
+        Text matches regex @"(?i)username|enable password|aaa ", "3-PostExploitation?: account or AAA change",
+        "3-PostExploitation?: management exposure or boot change")
+    | project TimeGenerated, Device, Signal = "DEV-Admin", Stage, Detail = Text;
+union Unplanned, Faults, Admin
+| sort by TimeGenerated desc

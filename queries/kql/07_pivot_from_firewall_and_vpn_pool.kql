@@ -1,0 +1,35 @@
+// =====================================================================================
+// ASA/FTD - pivots from the firewall, FMC or the VPN pool into the network
+// Platform : Microsoft Defender XDR Advanced Hunting (DeviceNetworkEvents)
+// Type     : HUNT. Becomes a detection once FirewallIPs / FmcIPs are filled in and baselined.
+// ATT&CK   : T1021, T1090, T1572, T1210
+//
+// Logic: a root-level implant on the firewall, or a compromised FMC, reaches inside from
+// the device's own addresses. Your endpoints see that as an inbound connection.
+//   NET-Pivot  inbound connections to admin and directory ports from the firewall's inside
+//              addresses or the FMC. Talos saw an FMC intrusion tunnel to LDAP, LDAPS,
+//              Kerberos, SMB, RPC and WinRM (UAT-11988, Qilin).
+//   NET-Pool   VPN-pool addresses reaching admin ports on servers, for the users 03 flagged.
+// Fill the three lists below. Nothing returns until you do.
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: 120d
+let FirewallIPs = dynamic([]);                               // ASA/FTD inside and management addresses
+let FmcIPs = dynamic([]);                                    // Secure Firewall Management Center addresses
+let VpnPools = dynamic([]);                                  // e.g. "172.16.200.0/24"
+let AdminPorts = dynamic([22, 88, 135, 139, 389, 445, 636, 3268, 3389, 5985, 5986]);
+DeviceNetworkEvents
+| where Timestamp > ago(lookback)
+| where ActionType in ("InboundConnectionAccepted", "ConnectionSuccess", "ConnectionAttempt")
+| where LocalPort in (AdminPorts)
+| extend FromFirewall = RemoteIP in (FirewallIPs), FromFmc = RemoteIP in (FmcIPs),
+         FromPool = ipv4_is_in_any_range(RemoteIP, VpnPools)
+| where FromFirewall or FromFmc or FromPool
+| summarize Connections = count(), Ports = make_set(LocalPort, 20), Targets = make_set(DeviceName, 50),
+            FirstSeen = min(Timestamp), LastSeen = max(Timestamp)
+          by RemoteIP, FromFirewall, FromFmc, FromPool
+| extend Signal = iff(FromPool, "NET-Pool", "NET-Pivot"),
+         Stage = case(FromFmc, "4-Pivot: FMC reaching admin/directory ports (Talos UAT-11988 pattern)",
+                      FromFirewall, "4-Pivot: firewall's own address reaching admin ports",
+                      "4-Pivot?: VPN pool to admin ports - check against 03 results")
+| sort by Connections desc

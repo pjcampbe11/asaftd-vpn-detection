@@ -1,0 +1,26 @@
+: Saved
+: Serial Number: SYNTHETIC0001
+ASA Version 9.20(4)235
+!
+hostname vpn-edge-01
+logging enable
+logging timestamp
+logging trap informational
+logging host inside 10.20.0.15
+no logging message 302013
+http server enable
+http 0.0.0.0 0.0.0.0 outside
+ssh 10.20.0.0 255.255.255.0 inside
+crypto ikev2 enable outside client-services port 443
+webvpn
+ enable outside
+ anyconnect enable
+ tunnel-group-list enable
+tunnel-group CORP-VPN type remote-access
+tunnel-group CORP-VPN general-attributes
+ address-pool VPN-POOL
+ authentication-server-group CORP-LDAP
+ secondary-authentication-server-group CORP-RADIUS
+tunnel-group CORP-VPN webvpn-attributes
+ authentication aaa
+ group-alias CORP enable

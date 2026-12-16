@@ -1,0 +1,83 @@
+{
+  "_about": "First fixed releases per Cisco advisory, as published up to 2026-12-16. Used by scripts/asaftd_triage.py and mirrored in docs/version-check.md. 'migrate' = Cisco lists no fix on that train; move to a fixed train. Always confirm with the Cisco Software Checker.",
+  "_sources": {
+    "sept_hardening": "https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-hardening-asaftdfmc-uvpPROhN",
+    "rce_131524": "https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-asaftd-vpn-rce-r4rHZ4QV",
+    "dos_20349": "https://www.cisco.com/c/en/us/support/docs/csa/cisco-sa-asaftd-vpn-dos-dzv4mQFF.html",
+    "dos_76418": "https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-asaftd-tunnel-dos-s6mgkb75",
+    "sslvpn_dec": "https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-asaftd-authbypass-h79qD82x"
+  },
+  "groups": {
+    "SEPT": {
+      "label": "September 16 hardening release",
+      "cves": ["CVE-2026-131524", "CVE-2026-20349", "CVE-2026-20329..20336"],
+      "asa": {
+        "9.16": ["9.16.4.103"],
+        "9.18": ["9.18.4.94"],
+        "9.19": "migrate",
+        "9.20": ["9.20.4.49"],
+        "9.22": ["9.22.3.26"],
+        "9.23": ["9.23.1.47"],
+        "9.24": ["9.24.1.26"]
+      },
+      "ftd": {
+        "7.0": ["7.0.10"],
+        "7.2": ["7.2.12"],
+        "7.3": "migrate",
+        "7.4": ["7.4.8"],
+        "7.6": ["7.6.6"],
+        "7.7": ["7.7.13"],
+        "10.0": ["10.0.2"],
+        "10.1": ["10.1.0"]
+      },
+      "asa_affected_hotfix_builds": ["9.18.4.135", "9.20.4.235", "9.22.3.191", "9.23.1.195", "9.23.1.211", "9.24.1.155", "9.24.1.221"],
+      "note": "Cisco: anyone who installed one of the listed hot fix builds must install the first fixed release, even where the hot fix build number is higher."
+    },
+    "OCT": {
+      "label": "CVE-2026-76418 (October 28)",
+      "cves": ["CVE-2026-76418"],
+      "asa": {
+        "9.16": ["9.16.4.104"],
+        "9.18": ["9.18.4.96"],
+        "9.20": ["9.20.4.50"],
+        "9.22": ["9.22.3.200"],
+        "9.23": ["9.23.1.48"],
+        "9.24": ["9.24.1.27", "9.24.10.1"]
+      },
+      "ftd": {
+        "7.0": ["7.0.11"],
+        "7.2": ["7.2.13"],
+        "7.4": ["7.4.9"],
+        "7.6": ["7.6.7"],
+        "7.7": ["7.7.14"],
+        "10.0": ["10.0.3"],
+        "10.1": ["10.1.1"]
+      },
+      "requires": "SSL VPN enabled and secondary-authentication-server-group on any tunnel group (including DefaultWEBVPNGroup)"
+    },
+    "DEC": {
+      "label": "December 16 SSL VPN advisory",
+      "cves": ["CVE-2026-131525", "CVE-2026-131526", "CVE-2026-131527", "CVE-2026-131529"],
+      "asa": {
+        "9.16": "migrate",
+        "9.18": "migrate",
+        "9.19": "migrate",
+        "9.20": ["9.20.4.54"],
+        "9.22": ["9.22.3.50"],
+        "9.23": "migrate",
+        "9.24": ["9.24.10.3"]
+      },
+      "ftd": {
+        "7.0": "migrate",
+        "7.2": "migrate",
+        "7.3": "migrate",
+        "7.4": {"release": "7.4.13", "hotfix_on": "7.4.12", "hotfix": "7.4.12-HZ-3"},
+        "7.6": {"release": "7.6.11", "hotfix_on": "7.6.10", "hotfix": "7.6.10-ES-1"},
+        "7.7": "migrate",
+        "10.0": "migrate",
+        "10.1": {"release": null, "hotfix_on": "10.1.1", "hotfix": "10.1.1-F-2 (Secure Firewall 200) or 10.1.1-E-1 (other platforms)"}
+      },
+      "requires": "SSL VPN enabled and at least one tunnel group (including DefaultWEBVPNGroup) using LDAP, RADIUS or LOCAL authentication. Not affected if every tunnel group uses certificate authentication with SCEP enrollment disabled."
+    }
+  }
+}

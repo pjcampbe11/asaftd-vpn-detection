@@ -1,0 +1,67 @@
+// =====================================================================================
+// ASA/FTD VPN - sessions without authentication, and session hand-offs
+// Platform : Microsoft Sentinel (firewall syslog, informational level)
+// Type     : DETECTION after tuning (exclude certificate-only and SAML tunnel groups first).
+// ATT&CK   : T1190, T1556.004, T1078, T1133
+//
+// Logic:
+//   VPN-NoAuth   a WebVPN / AnyConnect session starts (716001, 113039) for user+IP with no
+//                authentication success (716038 for the user or IP, 113004/113012 for the
+//                user) in the 10 minutes before. With a reject from the same IP first, it's
+//                the CVE-2026-131525 shape (stale auth handle reused). It's also what
+//                LINE VIPER's "AAA bypass for actor devices" looks like from the outside.
+//   VPN-Handoff  a user authenticates from IP A, and within 2 minutes a session for the same
+//                user starts from IP B with no authentication from B: the CVE-2026-131527 /
+//                -131529 shape (another user's pending login or session taken over).
+// Needs logging at informational (level 6) for these message IDs.
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: set to the full window, e.g. 120d (from 2026-09-01)
+// Cisco ASA / FTD syslog arrives in Sentinel either as CEF (CommonSecurityLog, Cisco ASA
+// connector) or as plain syslog (Syslog table). This block normalises both into one shape:
+//   Device  - firewall host name     MsgId - six-digit message ID     Text - full message
+let AsaLogs = union isfuzzy=true
+    (CommonSecurityLog
+     | where TimeGenerated > ago(lookback)
+     | where DeviceVendor =~ "Cisco" and DeviceProduct has_any ("ASA", "Firepower", "Threat Defense", "FTD")
+     | extend Device = coalesce(DeviceName, Computer), MsgId = tostring(DeviceEventClassID), Text = Message),
+    (Syslog
+     | where TimeGenerated > ago(lookback)
+     | where SyslogMessage has_any ("%ASA-", "%FTD-")
+     | extend Device = coalesce(HostName, Computer), MsgId = extract(@"%(ASA|FTD)-(\d)-(\d{6})", 3, SyslogMessage), Text = SyslogMessage)
+    | project TimeGenerated, Device, MsgId, Text;
+let UserIpRegex = @"User\s*<?([^>\s]+?)>?\s+IP\s*<?([0-9a-fA-F.:]+)>?";
+let ExcludedGroups = dynamic([]);                            // certificate-only / SAML tunnel groups
+let Ev = AsaLogs
+    | where MsgId in ("716001", "113039", "716038", "113004", "113012", "716039", "113005", "113015")
+    | extend User = coalesce(extract(UserIpRegex, 1, Text), extract(@"user = ([^\s:]+)", 1, Text)),
+             IP = coalesce(extract(UserIpRegex, 2, Text), extract(@"user IP = ([0-9a-fA-F.:]+)", 1, Text)),
+             Group = extract(@"Group\s*<?([^>\s]+)>?", 1, Text)
+    | where Group !in (ExcludedGroups);
+let Sessions = Ev | where MsgId in ("716001", "113039") | project SessTime = TimeGenerated, Device, User, IP, Group, SessText = Text;
+let AuthOk = Ev | where MsgId in ("716038", "113004", "113012") | project OkTime = TimeGenerated, Device, OkUser = User, OkIP = IP;
+let Rejects = Ev | where MsgId in ("716039", "113005", "113015") | project RejTime = TimeGenerated, Device, RejIP = IP;
+let NoAuth = Sessions
+    | join kind=leftouter AuthOk on Device
+    | extend Matched = iff(OkTime between ((SessTime - 10m) .. SessTime) and (OkUser == User or OkIP == IP), 1, 0)
+    | summarize Matched = max(Matched) by SessTime, Device, User, IP, Group, SessText
+    | where Matched == 0
+    | join kind=leftouter Rejects on Device
+    | extend RejFirst = iff(RejTime between ((SessTime - 10m) .. SessTime) and RejIP == IP, 1, 0)
+    | summarize RejFirst = max(RejFirst) by SessTime, Device, User, IP, Group, SessText
+    | project TimeGenerated = SessTime, Device, User, IP, Group, Signal = "VPN-NoAuth",
+              Stage = iff(RejFirst == 1, "1-ExploitAttempt: session after a reject, no auth success (CVE-2026-131525 shape)",
+                                         "1-ExploitAttempt?: session without auth success (rule out cert/SAML groups)"),
+              Detail = SessText;
+let Handoff = Sessions
+    | join kind=inner (AuthOk | where isnotempty(OkIP)) on Device
+    | where OkUser == User and OkIP != IP and OkTime between ((SessTime - 2m) .. SessTime)
+    | join kind=leftouter (AuthOk | project OkTime2 = OkTime, Device, OkUser2 = OkUser, OkIP2 = OkIP) on Device
+    | extend SameIpAuth = iff(OkUser2 == User and OkIP2 == IP and OkTime2 between ((SessTime - 2m) .. SessTime), 1, 0)
+    | summarize SameIpAuth = max(SameIpAuth), AuthFrom = make_set(OkIP, 5) by SessTime, Device, User, IP, Group, SessText
+    | where SameIpAuth == 0
+    | project TimeGenerated = SessTime, Device, User, IP, Group, Signal = "VPN-Handoff",
+              Stage = "1-ExploitAttempt: session from a different IP than the one that authenticated (CVE-2026-131527/-131529 shape)",
+              Detail = strcat("authenticated from ", tostring(AuthFrom), " | ", SessText);
+union NoAuth, Handoff
+| sort by TimeGenerated desc

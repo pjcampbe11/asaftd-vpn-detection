@@ -1,0 +1,50 @@
+// =====================================================================================
+// ASA/FTD - syslog silence and selective suppression
+// Platform : Microsoft Sentinel (firewall syslog)
+// Type     : HUNT. Schedule hourly once baselined.
+// ATT&CK   : T1685, T1070
+//
+// Logic: the ArcaneDoor actor suppressed specific syslog IDs in memory (302013, 302014,
+// 609002, 710005), so the running-config looks normal (Cisco detection guide).
+//   DEV-Silence  an hour where a device that normally logs connection messages (302013 /
+//                302014) sends none while it keeps sending other messages, or a device that
+//                stops sending anything at all.
+// 302013/302014 are informational; set them to a level you collect if you haven't
+// (`logging message 302013 level <n>`, see docs/architecture-guide.md C6).
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: set to the full window, e.g. 120d (from 2026-09-01)
+// Cisco ASA / FTD syslog arrives in Sentinel either as CEF (CommonSecurityLog, Cisco ASA
+// connector) or as plain syslog (Syslog table). This block normalises both into one shape:
+//   Device  - firewall host name     MsgId - six-digit message ID     Text - full message
+let AsaLogs = union isfuzzy=true
+    (CommonSecurityLog
+     | where TimeGenerated > ago(lookback)
+     | where DeviceVendor =~ "Cisco" and DeviceProduct has_any ("ASA", "Firepower", "Threat Defense", "FTD")
+     | extend Device = coalesce(DeviceName, Computer), MsgId = tostring(DeviceEventClassID), Text = Message),
+    (Syslog
+     | where TimeGenerated > ago(lookback)
+     | where SyslogMessage has_any ("%ASA-", "%FTD-")
+     | extend Device = coalesce(HostName, Computer), MsgId = extract(@"%(ASA|FTD)-(\d)-(\d{6})", 3, SyslogMessage), Text = SyslogMessage)
+    | project TimeGenerated, Device, MsgId, Text;
+let MinBaselineHours = 24;
+AsaLogs
+| summarize Total = count(), Conn = countif(MsgId in ("302013", "302014")) by Device, Hour = bin(TimeGenerated, 1h)
+| order by Device asc, Hour asc
+| extend PrevConn = prev(Conn), PrevDevice = prev(Device)
+| join kind=inner (
+    AsaLogs
+    | summarize HoursWithConn = dcountif(bin(TimeGenerated, 1h), MsgId in ("302013", "302014")) by Device
+  ) on Device
+| where HoursWithConn >= MinBaselineHours and Conn == 0 and Total > 0 and PrevDevice == Device and PrevConn > 0
+| project TimeGenerated = Hour, Device, Signal = "DEV-Silence",
+          Stage = "2a-Compromised?: connection messages stopped while other logging continues",
+          Detail = strcat(Total, " messages this hour, 0 of 302013/302014 (previous hour ", PrevConn, ")")
+| union (
+    AsaLogs
+    | summarize LastSeen = max(TimeGenerated), Events = count() by Device
+    | where LastSeen < ago(30m) and Events > 1000
+    | project TimeGenerated = LastSeen, Device, Signal = "DEV-Silence",
+              Stage = "2a-Compromised?: device stopped sending syslog", Detail = strcat("last message ", tostring(LastSeen))
+  )
+| sort by TimeGenerated desc

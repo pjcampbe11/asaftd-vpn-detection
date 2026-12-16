@@ -1,0 +1,21 @@
+`comment("
+=====================================================================================
+ASA/FTD - version inventory from the firewalls' own logs
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : INVENTORY.
+Logic    : the last software version each device reported. ASA logs its version at boot
+           and in some config messages; if your add-on extracts it, use that field. Compare
+           with docs/version-check.md or run scripts/asaftd_triage.py on `show version`.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog" OR "%ASA-" OR "%FTD-") earliest=-30d
+| rex "%(?<plat>ASA|FTD)-(?<sev>\d)-(?<msg_id>\d{6}):\s?(?<msg_text>.*)"
+| rex field=_raw "(?:Software )?Version (?<sw_version>\d+\.\d+(?:\(\d+\)\d+|\.\d+\.\d+))"
+| stats latest(sw_version) AS last_version latest(_time) AS last_seen values(plat) AS platform by host
+| eval signal="INV-Exposed", stage="Check last_version against docs/version-check.md"
+| convert ctime(last_seen)
+| sort host

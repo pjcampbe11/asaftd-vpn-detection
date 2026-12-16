@@ -1,0 +1,21 @@
+`comment("
+=====================================================================================
+ASA/FTD / FMC - published network IOCs
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : HUNT. No IOCs were published for CVE-2026-131524; these are the Talos FMC IOCs (Sept 2026).
+Logic    : any firewall, proxy or endpoint traffic to or from the Talos IPs. Load
+           iocs/iocs.csv as a lookup (asaftd_iocs.csv) to keep this current.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+| tstats summariesonly=false count min(_time) AS first_seen max(_time) AS last_seen
+    from datamodel=Network_Traffic
+    where (All_Traffic.src IN ("208.123.119.215","89.34.96.56","91.214.78.118","104.218.165.253","43.204.2.142")
+        OR All_Traffic.dest IN ("208.123.119.215","89.34.96.56","91.214.78.118","104.218.165.253","43.204.2.142")) earliest=-24h
+    by All_Traffic.src All_Traffic.dest All_Traffic.dest_port
+| eval signal="NET-IOC", stage="4-Pivot: published IOC match"
+| convert ctime(first_seen) ctime(last_seen)
+| sort - count

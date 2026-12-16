@@ -1,0 +1,27 @@
+`comment("
+=====================================================================================
+ASA/FTD - management logins and risky configuration commands
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : DETECTION.
+Logic    : DEV-Admin = 111008 / 111010 commands touching logging, checkheaps, core dumps,
+           accounts / AAA, captures, copies off the box, or management on outside.
+           DEV-Login = 605005 / 502103 / 611101 from outside your management networks.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog" OR "%ASA-" OR "%FTD-") earliest=-24h
+| rex "%(?<plat>ASA|FTD)-(?<sev>\d)-(?<msg_id>\d{6}):\s?(?<msg_text>.*)"
+| search msg_id IN ("111008","111010","605005","502103","611101")
+| rex field=msg_text "User '(?<admin_user>[^']+)'"
+| rex field=msg_text "from (IP )?(?<admin_src>[0-9a-fA-F.:]+)"
+| eval signal = case(
+    in(msg_id, "111008","111010") AND match(msg_text, "(?i)(no logging|logging message \d+ level|logging (trap|buffered|host) |checkheaps|coredump|username \S+ (password|privilege)|enable password|aaa (authentication|authorization)|\bcapture \S+|copy \S+ (tftp|ftp|scp|http|https|smb):|boot system|config-register|(http|ssh|telnet) \S+ \S+ (outside|internet|untrust))"), "DEV-Admin",
+    in(msg_id, "605005","502103","611101") AND isnotnull(admin_src) AND NOT cidrmatch("10.0.0.0/8", admin_src), "DEV-Login")
+``` replace 10.0.0.0/8 above with your management ranges ```
+| where isnotnull(signal)
+| eval stage = if(signal="DEV-Admin", "3-PostExploitation?: risky command - confirm with the change record", "3-PostExploitation?: management login from outside the management networks")
+| table _time host signal stage admin_user admin_src msg_text
+| sort - _time

@@ -1,0 +1,16 @@
+ASA Version 9.24(10)3
+!
+hostname vpn-edge-02
+logging enable
+logging host inside 10.20.0.15
+threat-detection service invalid-vpn-access
+threat-detection service remote-access-client-initiations hold-down 10 threshold 20
+threat-detection service remote-access-authentication hold-down 10 threshold 20
+webvpn
+ enable outside
+ no tunnel-group-list enable
+tunnel-group DefaultWEBVPNGroup webvpn-attributes
+ authentication certificate
+tunnel-group CERT-VPN type remote-access
+tunnel-group CERT-VPN webvpn-attributes
+ authentication certificate

@@ -1,0 +1,32 @@
+`comment("
+=====================================================================================
+ASA/FTD - pivots from the firewall, FMC or the VPN pool into the network
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : HUNT. Fill the lookups / ranges first.
+Logic    : NET-Pivot = connections to admin and directory ports whose source is the
+           firewall's own inside address or the FMC (Talos saw FMC tunnelling to LDAP,
+           Kerberos, SMB, RPC, WinRM). NET-Pool = VPN pool to the same ports. Uses the CIM
+           Network_Traffic datamodel; Sysmon EventCode 3 on servers works the same way.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+| tstats summariesonly=false count min(_time) AS first_seen max(_time) AS last_seen values(All_Traffic.dest) AS targets values(All_Traffic.dest_port) AS ports
+    from datamodel=Network_Traffic
+    where All_Traffic.dest_port IN (22,88,135,139,389,445,636,3268,3389,5985,5986) earliest=-24h
+    by All_Traffic.src
+| rename All_Traffic.src AS src
+``` fill these three with your addresses ```
+| eval from_firewall = if(in(src, "192.0.2.1"), 1, 0)
+| eval from_fmc = if(in(src, "192.0.2.2"), 1, 0)
+| eval from_pool = if(cidrmatch("172.16.200.0/24", src), 1, 0)
+| where from_firewall=1 OR from_fmc=1 OR from_pool=1
+| eval signal = if(from_pool=1, "NET-Pool", "NET-Pivot")
+| eval stage = case(from_fmc=1, "4-Pivot: FMC reaching admin/directory ports (Talos UAT-11988 pattern)",
+                    from_firewall=1, "4-Pivot: firewall's own address reaching admin ports",
+                    true(), "4-Pivot?: VPN pool to admin ports - check against 03 results")
+| convert ctime(first_seen) ctime(last_seen)
+| table src signal stage count ports targets first_seen last_seen
+| sort - count

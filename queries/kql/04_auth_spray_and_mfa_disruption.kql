@@ -1,0 +1,52 @@
+// =====================================================================================
+// ASA/FTD VPN - password spray and MFA challenge disruption
+// Platform : Microsoft Sentinel (firewall syslog)
+// Type     : HUNT.
+// ATT&CK   : T1110.003, T1499
+//
+// Logic:
+//   VPN-Spray       one source with rejects for 10+ distinct users in 10 minutes.
+//   VPN-Disrupt     a user who authenticates successfully, then gets rejects from 2+ other
+//                   IPs in the same 10 minutes: interference with someone else's login,
+//                   the shape CVE-2026-131526 (cancelling another user's password or MFA
+//                   challenge) would leave. Weak on its own; read with 03.
+// Enable Cisco's remote access VPN threat-detection services to block spray at the box
+// (docs/architecture-guide.md, control C4).
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: set to the full window, e.g. 120d (from 2026-09-01)
+// Cisco ASA / FTD syslog arrives in Sentinel either as CEF (CommonSecurityLog, Cisco ASA
+// connector) or as plain syslog (Syslog table). This block normalises both into one shape:
+//   Device  - firewall host name     MsgId - six-digit message ID     Text - full message
+let AsaLogs = union isfuzzy=true
+    (CommonSecurityLog
+     | where TimeGenerated > ago(lookback)
+     | where DeviceVendor =~ "Cisco" and DeviceProduct has_any ("ASA", "Firepower", "Threat Defense", "FTD")
+     | extend Device = coalesce(DeviceName, Computer), MsgId = tostring(DeviceEventClassID), Text = Message),
+    (Syslog
+     | where TimeGenerated > ago(lookback)
+     | where SyslogMessage has_any ("%ASA-", "%FTD-")
+     | extend Device = coalesce(HostName, Computer), MsgId = extract(@"%(ASA|FTD)-(\d)-(\d{6})", 3, SyslogMessage), Text = SyslogMessage)
+    | project TimeGenerated, Device, MsgId, Text;
+let UserIpRegex = @"User\s*<?([^>\s]+?)>?\s+IP\s*<?([0-9a-fA-F.:]+)>?";
+let Ev = AsaLogs
+    | where MsgId in ("716038", "716039", "113005", "113015")
+    | extend User = coalesce(extract(UserIpRegex, 1, Text), extract(@"user = ([^\s:]+)", 1, Text)),
+             IP = coalesce(extract(UserIpRegex, 2, Text), extract(@"user IP = ([0-9a-fA-F.:]+)", 1, Text));
+let Spray = Ev
+    | where MsgId in ("716039", "113005", "113015") and isnotempty(IP)
+    | summarize Users = dcount(User), Rejects = count(), Sample = make_set(User, 10) by IP, Window = bin(TimeGenerated, 10m)
+    | where Users >= 10
+    | project TimeGenerated = Window, IP, Signal = "VPN-Spray", Stage = "1-AuthAttempt: password spray",
+              Detail = strcat(Rejects, " rejects across ", Users, " users: ", tostring(Sample));
+let Disrupt = Ev
+    | where isnotempty(User) and User != "*****"
+    | summarize OkIPs = make_set_if(IP, MsgId == "716038", 10), RejIPs = make_set_if(IP, MsgId != "716038", 20)
+          by User, Window = bin(TimeGenerated, 10m)
+    | extend OtherRejIPs = set_difference(RejIPs, OkIPs)
+    | where array_length(OkIPs) > 0 and array_length(OtherRejIPs) >= 2
+    | project TimeGenerated = Window, IP = tostring(OtherRejIPs), Signal = "VPN-Disrupt",
+              Stage = "1-ExploitAttempt?: rejects for a user from other IPs while they log in",
+              Detail = strcat(User, " ok from ", tostring(OkIPs), ", rejected from ", tostring(OtherRejIPs));
+union Spray, Disrupt
+| sort by TimeGenerated desc

@@ -1,0 +1,35 @@
+`comment("
+=====================================================================================
+ASA/FTD VPN - TOP 1: if you only run one search, run this one.
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : DETECTION. Keep it after patching.
+Logic    : VPN-Reload = startup (199005) with no reload command / failover in the 60 min
+           before. VPN-Fault = serious fiber / heap errors. DEV-Admin = commands that change
+           logging, checkheaps, core dumps, accounts/AAA, start captures, copy files off the
+           box, or open management on outside.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog" OR "%ASA-" OR "%FTD-") earliest=-24h
+| rex "%(?<plat>ASA|FTD)-(?<sev>\d)-(?<msg_id>\d{6}):\s?(?<msg_text>.*)"
+| search msg_id IN ("199005","199001","104001","104002","111008","111010","199010","199011","716505","716507","716508","716509","716510","716515","716516","716519","716522","716528")
+| eval marker = if(in(msg_id, "199001","104001","104002") OR (in(msg_id, "111008","111010") AND match(msg_text, "(?i)\breload\b")), 1, 0)
+| sort 0 _time
+| streamstats time_window=60m sum(marker) AS planned_markers by host
+| eval signal = case(
+    msg_id="199005" AND planned_markers=0, "VPN-Reload",
+    in(msg_id, "199010","199011","716505","716507","716508","716509","716510","716515","716516","716519","716522","716528"), "VPN-Fault",
+    in(msg_id, "111008","111010") AND match(msg_text, "(?i)(no logging|logging message \d+ level|logging (trap|buffered|host) |checkheaps|coredump|username \S+ (password|privilege)|enable password|aaa (authentication|authorization)|\bcapture \S+|copy \S+ (tftp|ftp|scp|http|https|smb):|boot system|config-register|(http|ssh|telnet) \S+ \S+ (outside|internet|untrust))"), "DEV-Admin")
+| where isnotnull(signal)
+| eval stage = case(
+    signal="VPN-Reload", "1-ExploitAttempt: unplanned reload (crash)",
+    signal="VPN-Fault", "1-ExploitAttempt: serious internal error - pull crashinfo",
+    match(msg_text, "(?i)no logging|logging message \d+ level|checkheaps|coredump"), "3-PostExploitation?: logging or integrity check changed",
+    match(msg_text, "(?i)\bcapture \S+|copy \S+ (tftp|ftp|scp|http|https|smb):"), "3-PostExploitation?: capture or file copied off the box",
+    match(msg_text, "(?i)username|enable password|aaa "), "3-PostExploitation?: account or AAA change",
+    true(), "3-PostExploitation?: management exposure or boot change")
+| table _time host signal stage msg_id msg_text
+| sort - _time

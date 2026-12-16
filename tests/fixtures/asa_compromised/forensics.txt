@@ -1,0 +1,24 @@
+vpn-edge-01# show checkheaps
+Checkheaps stats from buffer validation runs
+--------------------------------------------
+Time elapsed since last run      : 4117 secs
+Duration of last run             : 0 millisecs
+Number of buffers created        : 91232
+Number of buffers allocated      : 90011
+Number of buffers free           : 1221
+Total memory in use              : 517842304 bytes
+Total number of runs             : 3311
+vpn-edge-01# show checkheaps
+Checkheaps stats from buffer validation runs
+--------------------------------------------
+Time elapsed since last run      : 4177 secs
+Total number of runs             : 3311
+vpn-edge-01# show memory region | include lina
+0x0000000000400000-0x0000000003f71000 r-xp 00000000 08:01 393295  /asa/bin/lina
+0x0000000003f71000-0x0000000004b5c000 rw-p 03b70000 08:01 393295  /asa/bin/lina
+0x00007f1c2a400000-0x00007f1c2a401000 r-xp 00000000 00:00 0       /asa/bin/lina
+vpn-edge-01# show kernel process | include lina_cs
+68081 29428 20 0 249856 100 1 S 3 0 0 lina_cs
+vpn-edge-01# dir disk0:
+Directory of disk0:/
+11     -rwx  41203      10:02:11 Nov 20 2026  firmware_update.log

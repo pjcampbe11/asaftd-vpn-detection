@@ -1,0 +1,30 @@
+`comment("
+=====================================================================================
+ASA/FTD VPN - portal scanning and handshake bursts
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : HUNT. Use to scope and block, not to page.
+Logic    : A) one source opening 30+ TLS sessions (725001) to the VPN service in 10 min.
+           B) proxy / WAF / load balancer logs in front of the ASA (CIM Web datamodel):
+              ASA portal paths from one source, 10+ in 10 min.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog" OR "%ASA-" OR "%FTD-") earliest=-24h
+| rex "%(?<plat>ASA|FTD)-(?<sev>\d)-(?<msg_id>\d{6}):\s?(?<msg_text>.*)"
+| search msg_id="725001"
+| rex field=msg_text "(?:with client|for) \S+?:(?<src_ip>[0-9a-fA-F.:]+)/"
+| where isnotnull(src_ip) AND NOT cidrmatch("10.0.0.0/8", src_ip) AND NOT cidrmatch("172.16.0.0/12", src_ip) AND NOT cidrmatch("192.168.0.0/16", src_ip)
+| bin _time span=10m
+| stats count AS handshakes values(host) AS devices by _time src_ip
+| where handshakes >= 30
+| eval signal="VPN-Scan", stage="0-Scan: handshake burst"
+| append [
+    | tstats summariesonly=false count from datamodel=Web where (Web.url="*/+CSCOE+/*" OR Web.url="*/+CSCOU+/*" OR Web.url="*/+webvpn+/*" OR Web.url="*/CACHE/sdesktop*" OR Web.url="*/+CSCOT+/*") by _time span=10m Web.src
+    | rename Web.src AS src_ip
+    | where count >= 10
+    | eval signal="VPN-Scan", stage="0-Scan: portal path probing", handshakes=count ]
+| table _time src_ip signal stage handshakes devices
+| sort - _time

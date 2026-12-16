@@ -1,0 +1,24 @@
+// =====================================================================================
+// ASA/FTD / FMC - published network IOCs
+// Platform : Microsoft Sentinel (CommonSecurityLog) and Defender XDR (DeviceNetworkEvents)
+// Type     : HUNT. IOCs age fast; behaviour queries matter more.
+// ATT&CK   : T1071, T1105
+//
+// No IOCs were published for CVE-2026-131524. These are the FMC intrusion IOCs Talos
+// published on 2026-09-09 (iocs/iocs.csv has the context and the full list).
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: 120d
+let IocIPs = dynamic(["208.123.119.215", "89.34.96.56", "91.214.78.118", "104.218.165.253", "43.204.2.142"]);
+union isfuzzy=true
+(CommonSecurityLog
+ | where TimeGenerated > ago(lookback)
+ | where SourceIP in (IocIPs) or DestinationIP in (IocIPs)
+ | project TimeGenerated, Where = coalesce(DeviceName, Computer), SourceIP, DestinationIP, DestinationPort, Detail = Message),
+(DeviceNetworkEvents
+ | where Timestamp > ago(lookback)
+ | where RemoteIP in (IocIPs)
+ | project TimeGenerated = Timestamp, Where = DeviceName, SourceIP = LocalIP, DestinationIP = RemoteIP, DestinationPort = RemotePort,
+           Detail = strcat(ActionType, " ", InitiatingProcessFileName))
+| extend Signal = "NET-IOC", Stage = "4-Pivot: published IOC match"
+| sort by TimeGenerated desc

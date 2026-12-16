@@ -1,0 +1,27 @@
+// =====================================================================================
+// ASA/FTD - exposure inventory from Defender Vulnerability Management
+// Platform : Microsoft Defender XDR Advanced Hunting
+// Type     : INVENTORY. Best effort: Defender only knows network devices it has discovered and assessed.
+// ATT&CK   : n/a
+//
+// Logic: Cisco network devices Defender has discovered, and any of them already mapped
+// to the 2026 ASA/FTD/FMC CVEs. A device missing here is NOT proof it's patched: confirm
+// with scripts/asaftd_triage.py or the Cisco Software Checker.
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let Cves = dynamic(["CVE-2026-131524", "CVE-2026-131525", "CVE-2026-131526", "CVE-2026-131527", "CVE-2026-131529",
+    "CVE-2026-76418", "CVE-2026-20349", "CVE-2026-20329", "CVE-2026-20330", "CVE-2026-20331", "CVE-2026-20332",
+    "CVE-2026-20333", "CVE-2026-20334", "CVE-2026-20335", "CVE-2026-20336", "CVE-2026-20079", "CVE-2026-20316"]);
+DeviceInfo
+| where Timestamp > ago(7d)
+| where Vendor =~ "Cisco" or Model has_any ("ASA", "Firepower", "Secure Firewall")
+| summarize arg_max(Timestamp, DeviceName, DeviceType, Model, OSVersion, PublicIP) by DeviceId
+| join kind=leftouter (
+    DeviceTvmSoftwareVulnerabilities
+    | where CveId in (Cves)
+    | summarize OpenCves = make_set(CveId, 20) by DeviceId
+  ) on DeviceId
+| extend Signal = "INV-Exposed",
+         Stage = iff(array_length(OpenCves) > 0, "Exposed: open 2026 ASA/FTD CVEs", "Not mapped - verify with the triage script")
+| project DeviceName, DeviceType, Model, OSVersion, PublicIP, OpenCves, Signal, Stage
+| sort by DeviceName asc

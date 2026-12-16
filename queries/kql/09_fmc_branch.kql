@@ -1,0 +1,33 @@
+// =====================================================================================
+// Secure FMC branch - CVE-2026-20079 / CVE-2026-20316 post-exploitation (Talos, Sept 2026)
+// Platform : Microsoft Sentinel (Syslog from FMC / Linux audit) and Defender XDR (DeviceNetworkEvents)
+// Type     : DETECTION for Part A; HUNT for Part B.
+// ATT&CK   : T1190, T1505.003, T1059.004, T1572, T1602.002
+//
+// Logic:
+//   FMC-Exec    commands Talos saw on compromised FMCs: package_info.pl running a planted
+//               license.tmp as root, the mkfifo/sh/nc reverse shell, cmd.jar running
+//               OmniQuery.pl against the user database, socks5.py, the web shell parameter.
+//               Needs FMC (or auditd) process logging forwarded as syslog.
+//   FMC-Tunnel  one FMC address reaching 10+ internal hosts on directory and admin ports in
+//               an hour: the SOCKS / reverse-SSH tunnelling Talos saw before Qilin.
+// See docs/fmc-branch.md.
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: 120d
+let FmcIPs = dynamic([]);                                    // fill in
+let FmcRegex = @"(?i)(package_info\.pl\s+\S*license\.tmp|license\.tmp\s+--lsm|mkfifo /tmp/\w+;\s*cat /tmp/\w+\s*\|\s*/bin/sh|OmniQuery\.pl\s+-db\s+mdb|java\s+-jar\s+\S*cmd\.jar|socks5\.py|F6C1F0E7)";
+let PartA = Syslog
+    | where TimeGenerated > ago(lookback)
+    | where SyslogMessage matches regex FmcRegex
+    | project TimeGenerated, Where = coalesce(HostName, Computer), Signal = "FMC-Exec",
+              Stage = "3-PostExploitation: FMC intrusion tooling (Talos)", Detail = SyslogMessage;
+let PartB = DeviceNetworkEvents
+    | where Timestamp > ago(lookback)
+    | where RemoteIP in (FmcIPs) and LocalPort in (88, 135, 389, 445, 636, 3268, 5985)
+    | summarize Hosts = dcount(DeviceName), Ports = make_set(LocalPort, 10) by RemoteIP, Hour = bin(Timestamp, 1h)
+    | where Hosts >= 10
+    | project TimeGenerated = Hour, Where = RemoteIP, Signal = "FMC-Tunnel",
+              Stage = "4-Pivot: FMC fanning out to directory/admin ports", Detail = strcat(Hosts, " hosts, ports ", tostring(Ports));
+union PartA, PartB
+| sort by TimeGenerated desc

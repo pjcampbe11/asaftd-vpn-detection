@@ -1,0 +1,50 @@
+// =====================================================================================
+// ASA/FTD VPN - unplanned reloads and crash context
+// Platform : Microsoft Sentinel (firewall syslog)
+// Type     : DETECTION for the reload itself; the context columns are for the investigation.
+// ATT&CK   : T1190, T1499.004
+//
+// Logic: each unplanned reload (startup with no reload command or failover in the 60 min
+// before) with the last messages the device sent before it went down and the outside
+// sources that opened TLS sessions to it in the 5 minutes before. Use the sources to scope
+// and the last messages to see whether a fault (716xxx / 199010) preceded the crash.
+// Next step on the device: `show crashinfo` and `show tech-support` before anything else.
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: set to the full window, e.g. 120d (from 2026-09-01)
+// Cisco ASA / FTD syslog arrives in Sentinel either as CEF (CommonSecurityLog, Cisco ASA
+// connector) or as plain syslog (Syslog table). This block normalises both into one shape:
+//   Device  - firewall host name     MsgId - six-digit message ID     Text - full message
+let AsaLogs = union isfuzzy=true
+    (CommonSecurityLog
+     | where TimeGenerated > ago(lookback)
+     | where DeviceVendor =~ "Cisco" and DeviceProduct has_any ("ASA", "Firepower", "Threat Defense", "FTD")
+     | extend Device = coalesce(DeviceName, Computer), MsgId = tostring(DeviceEventClassID), Text = Message),
+    (Syslog
+     | where TimeGenerated > ago(lookback)
+     | where SyslogMessage has_any ("%ASA-", "%FTD-")
+     | extend Device = coalesce(HostName, Computer), MsgId = extract(@"%(ASA|FTD)-(\d)-(\d{6})", 3, SyslogMessage), Text = SyslogMessage)
+    | project TimeGenerated, Device, MsgId, Text;
+let ErrorIds = dynamic(["199010","199011","716505","716507","716508","716509","716510","716515","716516","716519","716522","716528"]);
+let Starts = AsaLogs | where MsgId == "199005" | project StartTime = TimeGenerated, Device;
+let Planned = AsaLogs
+    | where MsgId in ("199001", "104001", "104002") or (MsgId in ("111008", "111010") and Text matches regex @"(?i)\breload\b")
+    | project MarkTime = TimeGenerated, Device;
+let Crashes = Starts
+    | join kind=leftouter Planned on Device
+    | extend IsPlanned = iff(MarkTime between ((StartTime - 60m) .. StartTime), 1, 0)
+    | summarize Planned = max(IsPlanned) by Device, StartTime
+    | where Planned == 0;
+let Before = AsaLogs
+    | join kind=inner Crashes on Device
+    | where TimeGenerated between ((StartTime - 5m) .. StartTime) and MsgId != "199005";
+Before
+| extend SrcIP = extract(@"(?:with client|for) \S+?:([0-9a-fA-F.:]+)/", 1, Text)
+| summarize LastMessages = make_list(strcat(MsgId, " ", substring(Text, 0, 160)), 25),
+            FaultsBefore = countif(MsgId in (ErrorIds)),
+            SourcesBefore = make_set_if(SrcIP, isnotempty(SrcIP) and not(ipv4_is_private(SrcIP)), 50)
+          by Device, StartTime
+| extend Signal = "VPN-Reload",
+         Stage = iff(FaultsBefore > 0, "1-ExploitAttempt: unplanned reload after an internal fault",
+                                       "1-ExploitAttempt: unplanned reload")
+| sort by StartTime desc

@@ -1,0 +1,27 @@
+`comment("
+=====================================================================================
+Secure FMC branch - CVE-2026-20079 / CVE-2026-20316 post-exploitation (Talos, Sept 2026)
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : DETECTION (A) / HUNT (B).
+Logic    : A) FMC-Exec: the commands Talos saw (package_info.pl + license.tmp, mkfifo/nc
+              reverse shell, cmd.jar + OmniQuery.pl, socks5.py, web shell parameter) in FMC
+              or Linux audit syslog. B) FMC-Tunnel: one FMC address reaching 10+ hosts on
+              directory / admin ports in an hour. See docs/fmc-branch.md.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+index=* (sourcetype=syslog OR sourcetype=linux_audit OR sourcetype="cisco:fmc*") ("license.tmp" OR "mkfifo" OR "OmniQuery" OR "cmd.jar" OR "socks5.py" OR "F6C1F0E7") earliest=-24h
+| where match(_raw, "(?i)(package_info\.pl\s+\S*license\.tmp|license\.tmp\s+--lsm|mkfifo /tmp/\w+;\s*cat /tmp/\w+\s*\|\s*/bin/sh|OmniQuery\.pl\s+-db\s+mdb|java\s+-jar\s+\S*cmd\.jar|socks5\.py|F6C1F0E7)")
+| eval signal="FMC-Exec", stage="3-PostExploitation: FMC intrusion tooling (Talos)"
+| table _time host signal stage _raw
+| append [
+    | tstats summariesonly=false dc(All_Traffic.dest) AS hosts values(All_Traffic.dest_port) AS ports
+        from datamodel=Network_Traffic
+        where All_Traffic.src IN ("192.0.2.2") All_Traffic.dest_port IN (88,135,389,445,636,3268,5985) earliest=-24h
+        by All_Traffic.src _time span=1h
+    | where hosts >= 10
+    | eval signal="FMC-Tunnel", stage="4-Pivot: FMC fanning out to directory/admin ports" ]
+| sort - _time

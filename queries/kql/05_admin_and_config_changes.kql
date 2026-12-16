@@ -1,0 +1,44 @@
+// =====================================================================================
+// ASA/FTD - management logins and risky configuration commands
+// Platform : Microsoft Sentinel (firewall syslog)
+// Type     : DETECTION.
+// ATT&CK   : T1059.008, T1685, T1040, T1602.002, T1098
+//
+// Logic:
+//   DEV-Admin   111008 / 111010 commands that change logging, checkheaps or core dumps, add
+//               accounts or change AAA, start captures, copy files off the box, or open
+//               management on an outside interface. LINE VIPER ran CLI commands, packet
+//               captures and syslog suppression from inside LINA (NCSC).
+//   DEV-Login   management logins (605005) or privilege changes (502103) from a source outside
+//               your management networks. Fill MgmtNets first.
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: set to the full window, e.g. 120d (from 2026-09-01)
+// Cisco ASA / FTD syslog arrives in Sentinel either as CEF (CommonSecurityLog, Cisco ASA
+// connector) or as plain syslog (Syslog table). This block normalises both into one shape:
+//   Device  - firewall host name     MsgId - six-digit message ID     Text - full message
+let AsaLogs = union isfuzzy=true
+    (CommonSecurityLog
+     | where TimeGenerated > ago(lookback)
+     | where DeviceVendor =~ "Cisco" and DeviceProduct has_any ("ASA", "Firepower", "Threat Defense", "FTD")
+     | extend Device = coalesce(DeviceName, Computer), MsgId = tostring(DeviceEventClassID), Text = Message),
+    (Syslog
+     | where TimeGenerated > ago(lookback)
+     | where SyslogMessage has_any ("%ASA-", "%FTD-")
+     | extend Device = coalesce(HostName, Computer), MsgId = extract(@"%(ASA|FTD)-(\d)-(\d{6})", 3, SyslogMessage), Text = SyslogMessage)
+    | project TimeGenerated, Device, MsgId, Text;
+let AdminRegex = @"(?i)(no logging|logging message \d+ level|logging (trap|buffered|host) |checkheaps|coredump|username \S+ (password|privilege)|enable password|aaa (authentication|authorization)|\bcapture \S+|copy \S+ (tftp|ftp|scp|http|https|smb):|boot system|config-register|(http|ssh|telnet) \S+ \S+ (outside|internet|untrust))";
+let MgmtNets = dynamic(["10.0.0.0/8"]);                      // your jump hosts / management ranges
+let Admin = AsaLogs
+    | where MsgId in ("111008", "111010") and Text matches regex AdminRegex
+    | extend Who = coalesce(extract(@"User '([^']+)'", 1, Text), ""), From = extract(@"from IP ([0-9a-fA-F.:]+)", 1, Text)
+    | project TimeGenerated, Device, Signal = "DEV-Admin",
+              Stage = "3-PostExploitation?: risky command - confirm with the change record", Who, From, Detail = Text;
+let Logins = AsaLogs
+    | where MsgId in ("605005", "502103", "611101")
+    | extend From = extract(@"from ([0-9a-fA-F.:]+)/", 1, Text)
+    | where isnotempty(From) and not(ipv4_is_in_any_range(From, MgmtNets))
+    | project TimeGenerated, Device, Signal = "DEV-Login",
+              Stage = "3-PostExploitation?: management login from outside the management networks", Who = "", From, Detail = Text;
+union Admin, Logins
+| sort by TimeGenerated desc

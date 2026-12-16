@@ -1,0 +1,31 @@
+`comment("
+=====================================================================================
+ASA/FTD VPN - unplanned reloads with the 5 minutes before them
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : DETECTION for the reload; the context is for the investigation.
+Logic    : for each unplanned reload, the messages the device sent in the 5 minutes before
+           and the outside sources that opened TLS sessions to it. A fault (716xxx / 199010)
+           right before the crash is worth a TAC case with `show crashinfo`.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog" OR "%ASA-" OR "%FTD-") earliest=-24h
+| rex "%(?<plat>ASA|FTD)-(?<sev>\d)-(?<msg_id>\d{6}):\s?(?<msg_text>.*)"
+| rex field=msg_text "(?:with client|for) \S+?:(?<src_ip>[0-9a-fA-F.:]+)/"
+| eval marker = if(in(msg_id, "199001","104001","104002") OR (in(msg_id, "111008","111010") AND match(msg_text, "(?i)\breload\b")), 1, 0)
+| sort 0 _time
+| streamstats time_window=60m sum(marker) AS planned_markers by host
+| eval crash_ts = if(msg_id="199005" AND planned_markers=0, _time, null())
+| reverse
+| streamstats last(crash_ts) AS next_crash by host
+| where isnotnull(next_crash) AND next_crash - _time <= 300 AND next_crash >= _time
+| eval fault = if(in(msg_id, "199010","199011","716505","716507","716508","716509","716510","716515","716516","716519","716522","716528"), 1, 0)
+| eval outside_src = if(isnotnull(src_ip) AND NOT cidrmatch("10.0.0.0/8", src_ip) AND NOT cidrmatch("172.16.0.0/12", src_ip) AND NOT cidrmatch("192.168.0.0/16", src_ip), src_ip, null())
+| eval line = msg_id . " " . substr(msg_text, 1, 160)
+| stats sum(fault) AS faults_before values(outside_src) AS sources_before list(line) AS last_messages by host next_crash
+| eval signal="VPN-Reload", stage = if(faults_before > 0, "1-ExploitAttempt: unplanned reload after an internal fault", "1-ExploitAttempt: unplanned reload")
+| convert ctime(next_crash) AS crash_time
+| table crash_time host signal stage faults_before sources_before last_messages

@@ -1,0 +1,49 @@
+`comment("
+=====================================================================================
+ASA/FTD VPN - stage classifier per source IP
+Platform : Splunk. Firewall syslog as sourcetype cisco:asa (Splunk Add-on for Cisco ASA)
+           or cisco:ftd:syslog. The message ID is extracted here with rex, so the search
+           works whether or not your add-on already sets message_id.
+Type     : HUNT. Run over the full window.
+Logic    : 1. Mark unplanned reloads (startup with no reload command / failover in 60 min).
+           2. Reverse to newest-first; streamstats then carries the NEAREST LATER crash back
+              to every earlier event on the same host.
+           3. A source whose handshake or connection came within 5 min before a crash is a
+              crash suspect. Then label each source by what else it did.
+Stage labels follow docs/triage-model.md; Signal codes follow the README.
+Hunt window: set earliest=-120d (from 2026-09-01).
+=====================================================================================
+")`
+index=network (sourcetype="cisco:asa" OR sourcetype="cisco:ftd:syslog" OR "%ASA-" OR "%FTD-") earliest=-24h
+| rex "%(?<plat>ASA|FTD)-(?<sev>\d)-(?<msg_id>\d{6}):\s?(?<msg_text>.*)"
+| search msg_id IN ("199005","199001","104001","104002","111008","111010","725001","302013","716038","716039","113005","113015","716001","113039")
+| rex field=msg_text "(?:with client|for) \S+?:(?<src_ip>[0-9a-fA-F.:]+)/"
+| rex field=msg_text "User\s*<?(?<vpn_user>[^>\s]+?)>?\s+IP\s*<?(?<vpn_ip>[0-9a-fA-F.:]+)>?"
+| rex field=msg_text "user = (?<aaa_user>[^\s:]+)"
+| rex field=msg_text "user IP = (?<aaa_ip>[0-9a-fA-F.:]+)"
+| eval user_n = coalesce(vpn_user, aaa_user), ip_n = coalesce(vpn_ip, aaa_ip)
+| eval src = coalesce(src_ip, ip_n)
+| eval marker = if(in(msg_id, "199001","104001","104002") OR (in(msg_id, "111008","111010") AND match(msg_text, "(?i)\breload\b")), 1, 0)
+| sort 0 _time
+| streamstats time_window=60m sum(marker) AS planned_markers by host
+| eval crash_ts = if(msg_id="199005" AND planned_markers=0, _time, null())
+| reverse
+| streamstats last(crash_ts) AS next_crash by host
+| eval before_crash = if(in(msg_id, "725001","302013") AND isnotnull(next_crash) AND next_crash - _time <= 300 AND next_crash >= _time, 1, 0)
+| where isnotnull(src) AND NOT cidrmatch("10.0.0.0/8", src) AND NOT cidrmatch("172.16.0.0/12", src) AND NOT cidrmatch("192.168.0.0/16", src)
+| stats sum(before_crash) AS contacts_before_crash
+        count(eval(msg_id="725001")) AS handshakes
+        count(eval(in(msg_id, "716039","113005","113015"))) AS rejects
+        count(eval(msg_id="716038")) AS auth_ok
+        count(eval(in(msg_id, "716001","113039"))) AS session_starts
+        values(user_n) AS users values(host) AS devices min(_time) AS first_seen max(_time) AS last_seen
+        by src
+| eval stage = case(
+    contacts_before_crash > 0, "1-ExploitAttempt: last contact before an unplanned reload",
+    session_starts > 0 AND auth_ok = 0 AND rejects > 0, "1-ExploitAttempt: session after rejects, no auth success (CVE-2026-131525 shape)",
+    session_starts > 0 AND auth_ok = 0, "1-ExploitAttempt?: session without auth success seen (check cert/SAML groups)",
+    rejects > 0 AND auth_ok = 0, "1-AuthAttempt: rejects only",
+    handshakes > 0, "0-Scan: handshakes, no auth attempt",
+    true(), "2b-NoEvidence: authenticated normally")
+| convert ctime(first_seen) ctime(last_seen)
+| sort - contacts_before_crash - session_starts - rejects

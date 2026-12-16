@@ -1,0 +1,45 @@
+// =====================================================================================
+// ASA/FTD VPN - portal scanning and handshake bursts
+// Platform : Microsoft Sentinel (firewall syslog; optional proxy / WAF CEF with RequestURL)
+// Type     : HUNT. Scanning is constant on internet-facing ASAs; use this to scope and to block, not to page.
+// ATT&CK   : T1595.002
+//
+// Logic: Part A - sources opening many TLS sessions to the VPN service (725001) in 10
+// minutes without trying to log in. Part B - if a proxy, load balancer or WAF in front of
+// the ASA forwards CEF with RequestURL, the ASA portal paths (/+CSCOE+/, /+CSCOU+/,
+// /+webvpn+/, /CACHE/) from sources that never authenticate.
+// Every row gets a Stage label from docs/triage-model.md and a Signal code from the README.
+// =====================================================================================
+let lookback = 1d;                                           // hunt: set to the full window, e.g. 120d (from 2026-09-01)
+// Cisco ASA / FTD syslog arrives in Sentinel either as CEF (CommonSecurityLog, Cisco ASA
+// connector) or as plain syslog (Syslog table). This block normalises both into one shape:
+//   Device  - firewall host name     MsgId - six-digit message ID     Text - full message
+let AsaLogs = union isfuzzy=true
+    (CommonSecurityLog
+     | where TimeGenerated > ago(lookback)
+     | where DeviceVendor =~ "Cisco" and DeviceProduct has_any ("ASA", "Firepower", "Threat Defense", "FTD")
+     | extend Device = coalesce(DeviceName, Computer), MsgId = tostring(DeviceEventClassID), Text = Message),
+    (Syslog
+     | where TimeGenerated > ago(lookback)
+     | where SyslogMessage has_any ("%ASA-", "%FTD-")
+     | extend Device = coalesce(HostName, Computer), MsgId = extract(@"%(ASA|FTD)-(\d)-(\d{6})", 3, SyslogMessage), Text = SyslogMessage)
+    | project TimeGenerated, Device, MsgId, Text;
+let BurstThreshold = 30;
+let PartA = AsaLogs
+    | where MsgId == "725001"
+    | extend SrcIP = extract(@"(?:with client|for) \S+?:([0-9a-fA-F.:]+)/", 1, Text)
+    | where isnotempty(SrcIP) and not(ipv4_is_private(SrcIP))
+    | summarize Handshakes = count(), Devices = make_set(Device, 10) by SrcIP, Window = bin(TimeGenerated, 10m)
+    | where Handshakes >= BurstThreshold
+    | project TimeGenerated = Window, SrcIP, Signal = "VPN-Scan", Stage = "0-Scan: handshake burst",
+              Detail = strcat(Handshakes, " TLS handshakes in 10 min to ", tostring(Devices));
+let PartB = CommonSecurityLog
+    | where TimeGenerated > ago(lookback)
+    | where RequestURL has_any ("/+CSCOE+/", "/+CSCOU+/", "/+webvpn+/", "/CACHE/sdesktop", "/+CSCOT+/")
+    | where not(ipv4_is_private(SourceIP))
+    | summarize Requests = count(), Paths = make_set(RequestURL, 10) by SrcIP = SourceIP, Window = bin(TimeGenerated, 10m)
+    | where Requests >= 10
+    | project TimeGenerated = Window, SrcIP, Signal = "VPN-Scan", Stage = "0-Scan: portal path probing",
+              Detail = strcat(Requests, " requests: ", tostring(Paths));
+union PartA, PartB
+| sort by TimeGenerated desc
